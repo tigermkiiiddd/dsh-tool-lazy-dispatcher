@@ -9,10 +9,10 @@
  * @module @deepseek-ai/dsh-tool-lazy-dispatcher
  */
 
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { defineTool, type ToolRunContext, type ToolResult } from '@deepseek-ai/dsh-tools'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+import { defineTool, RUN_CODE_NAME, type ToolRegistry, type ToolDefinition, type ToolRunContext, type ToolResult } from '@deepseek-ai/dsh-tools'
+import { scopeOf } from '@deepseek-ai/dsh-scope'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-system-prompt'
@@ -103,6 +103,59 @@ function isFoldingEnabled(ctx: Context, config: Config): boolean {
   return true
 }
 
+type Scope = Parameters<ToolRegistry['getAll']>[0]
+type ToolSource = Pick<ToolRegistry, 'get' | 'getAll'>
+type CatalogRead = { scope: Scope; entries?: readonly ToolDefinition[] }
+
+/**
+ * A host-side view of the already-selected root. Do not replace the agent's
+ * root: that would discard a preset's allowlist or other registry behavior.
+ * Lookups still use that root; the model step captures only getAll() entries.
+ */
+class FoldingToolRegistry implements ToolRegistry {
+  private source?: ToolSource
+  private reader?: CatalogRead
+
+  constructor(private readonly pinned: () => Set<string> | undefined) {}
+
+  register(): never { throw new Error('Register tools through ctx.tools') }
+
+  include(source: ToolSource): () => void {
+    if (this.source !== undefined) throw new Error('Folding view already has an upstream root')
+    this.source = source
+    return () => { if (this.source === source) this.source = undefined }
+  }
+
+  get(name: string, scope?: Scope): ToolDefinition | undefined {
+    return this.source?.get(name, scope)
+  }
+
+  getAll(scope?: Scope): readonly ToolDefinition[] {
+    const all = this.source?.getAll(scope) ?? []
+    if (this.reader !== undefined && this.reader.scope === scope) this.reader.entries = all
+    if (scope === undefined) return all
+    const names = new Set(all.map(tool => tool.name))
+    // Preserve PTC, conflict diagnostics and presets that do not admit the dispatcher.
+    if (names.size !== all.length || names.has(RUN_CODE_NAME)
+      || !MANDATORY_META_TOOLS.every(name => names.has(name))) return all
+    const pinned = this.pinned()
+    return pinned === undefined ? all : all.filter(tool => pinned.has(tool.name))
+  }
+
+  /** Inspect only when our view actually serves this scope, never a child host's root. */
+  catalog(scope: Scope, list: () => readonly ToolDefinition[]) {
+    const prior = this.reader
+    const read: CatalogRead = { scope }
+    this.reader = read
+    try {
+      const visible = list()
+      return { all: read.entries ?? visible, visible }
+    } finally {
+      this.reader = prior
+    }
+  }
+}
+
 /** The only three indispensable meta-tools provided by this dispatcher that must always remain pinned. */
 export const MANDATORY_META_TOOLS: readonly string[] = [
   'list_tools',
@@ -111,7 +164,7 @@ export const MANDATORY_META_TOOLS: readonly string[] = [
 ]
 
 /** Root contexts that already registered the meta-tools in this process. */
-const META_TOOL_OWNER = new WeakSet<Context>()
+const META_TOOL_OWNER = new WeakSet<object>()
 
 /**
  * Claim ownership of the process-global meta-tools.
@@ -124,7 +177,9 @@ const META_TOOL_OWNER = new WeakSet<Context>()
  * @returns whether this mount is the one that registers the meta-tools.
  */
 function claimMetaTools(ctx: Context): boolean {
-  const owner = ctx.root
+  // Cordis 4.2 gates string property reads behind the plugin's `inject`, so
+  // the root context is reached through the `Context.root` symbol instead.
+  const owner: object = scopeOf(ctx) ?? ctx[Context.root]
   if (META_TOOL_OWNER.has(owner)) return false
   META_TOOL_OWNER.add(owner)
   ctx.effect(() => () => { META_TOOL_OWNER.delete(owner) }, 'tool-lazy-dispatcher: meta-tool ownership')
@@ -283,11 +338,20 @@ export function parseInnerArgs(raw: unknown): Record<string, unknown> {
 }
 
 export function apply(ctx: Context, config: Config = {}): void {
-  // The meta-tools are process-global singletons. A bundle may list this plugin
-  // twice — once in the host plane and once in an agent preset — and a second
-  // `register()` would otherwise reject the duplicate name and fail the whole
-  // composition. The first mount owns the tools; later mounts skip them.
   const ownsTools = claimMetaTools(ctx)
+  const rootContext = scopeOf(ctx) === undefined
+  const foldingRoot = ownsTools && rootContext && config.lazyToolFolding !== false
+    ? new FoldingToolRegistry(() => isFoldingEnabled(ctx, config) ? resolvePinnedTools(ctx, config) : undefined)
+    : undefined
+
+  const catalog = (scope?: Scope) => {
+    const list = () => ctx.tools.getAll(scope)
+    if (foldingRoot !== undefined) return foldingRoot.catalog(scope, list)
+    const visible = list()
+    return { all: visible, visible }
+  }
+  const offeredTool = (name: string, scope?: Scope) =>
+    catalog(scope).all.some(tool => tool.name === name) ? ctx.tools.get(name, scope) : undefined
 
   // 1. Register list_tools (with search action and query)
   if (ownsTools) ctx.tools.register(defineTool({
@@ -316,7 +380,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       }],
     },
     execute(args, exec) {
-      const allTools = ctx.tools.schemas(exec.agent)
+      // Folded tools stay discoverable: they are executable through call_tool,
+      // so a search must find them even though the wire schema hides them.
+      const { all: allTools, visible } = catalog(exec.agent)
       const action = args.action ?? (args.query ? 'search' : 'list')
       const query = (args.query ?? '').toLowerCase().trim()
       const categoryFilter = (args.category ?? '').toLowerCase().trim()
@@ -341,6 +407,11 @@ export function apply(ctx: Context, config: Config = {}): void {
         return Promise.resolve(`No tools found matching query "${query}". Try different keywords or check available tools.`)
       }
 
+      // Names this agent sees only through this dispatcher (folded from the
+      // wire schema); calls for them must go through call_tool.
+      const visibleNames = new Set(visible.map(tool => tool.name))
+      const foldedNames = new Set(allTools.map(tool => tool.name).filter(name => !visibleNames.has(name)))
+
       // If browsing without a search query, return the one-line catalog to avoid token explosion
       if (action === 'list' && !query) {
         const lines = [
@@ -349,6 +420,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           '',
           'Tip: Call `list_tools({ query: "<keyword>" })` to return complete descriptions and parameter schemas for matching tools, or `call_tool({ name: "<tool_name>", arguments: { ... } })` to execute.',
         ]
+        appendFoldedNote(lines, matches, foldedNames)
         return Promise.resolve(lines.join('\n'))
       }
 
@@ -378,6 +450,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
 
       lines.push('Tip: Call `call_tool({ name: "<tool_name>", arguments: { ... } })` to execute.')
+      appendFoldedNote(lines, matches, foldedNames)
 
       return Promise.resolve(lines.join('\n'))
     },
@@ -418,7 +491,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       if (Array.isArray(args.names) && args.names.length > 0) {
         const results = args.names.map((toolName) => {
-          const def = ctx.tools.get(toolName, exec.agent)
+          const def = offeredTool(toolName, exec.agent)
           if (!def) {
             return {
               name: toolName,
@@ -435,7 +508,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
 
       const targetName = args.name!
-      const def = ctx.tools.get(targetName, exec.agent)
+      const def = offeredTool(targetName, exec.agent)
       if (!def) {
         throw new Error(`Tool "${targetName}" is not registered or not visible in current scope. Call list_tools to discover available tools.`)
       }
@@ -491,6 +564,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     },
     async execute(args, exec: ToolRunContext) {
       const targetName = args.name
+      if (MANDATORY_META_TOOLS.includes(targetName) || offeredTool(targetName, exec.agent) === undefined) {
+        throw new Error(`Tool "${targetName}" is not available for dispatch in current scope.`)
+      }
       const targetArgs = parseInnerArgs(args.arguments)
       const subCallId = ToolCallId(`${String(exec.callId)}:dispatch:${++subCallCounter}:${targetName}`)
 
@@ -528,7 +604,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       if (result.isError) {
         let hint = ''
-        const targetDef = ctx.tools.get(targetName, exec.agent)
+        const targetDef = offeredTool(targetName, exec.agent)
         const params = targetDef?.parameters as Record<string, unknown> | undefined
         const props = (params && typeof params.properties === 'object' && params.properties !== null)
           ? (params.properties as Record<string, unknown>)
@@ -603,83 +679,40 @@ export function apply(ctx: Context, config: Config = {}): void {
     },
   }))
 
-  // 4. Fold non-pinned tools per agent.
-  //
-  // Folding cannot happen on `system-prompt/assemble`. That waterfall receives a
-  // `PromptPresentation` — sections, contexts, variables — and `assemble()`
-  // overwrites `tools` from its own local variable after the waterfall returns, so
-  // mutating the result there never reached the wire. Reading `assembly.tools`
-  // there also assumed a field the waterfall never promises: where the field was
-  // absent, this hook threw `Cannot read properties of undefined (reading
-  // 'length')` and failed the whole turn. `tools.restrict()` is the supported
-  // seam: it removes tools from one agent view, keeping schema presentation,
-  // lookup, and execution aligned.
-  //
-  // The restriction refreshes when an agent starts running. `agent/pre-step` is
-  // too late: the loop resolves tool admission and assembles the prompt *before*
-  // that waterfall runs, so a restriction installed there misses its own step.
-  const folding = new WeakMap<Agent, { dispose: () => void; denied: readonly string[]; text: string }>()
-
-  const hiddenToolOf = (agent: Agent, name: string): { name: string; description: string; parameters?: unknown } => {
-    const definition = ctx.tools.get(name, agent)
-    return {
-      name,
-      description: definition?.description ?? '',
-      ...definition?.parameters === undefined ? {} : { parameters: definition.parameters },
-    }
-  }
-
-  const refreshFolding = (agent: Agent): void => {
-    if (!isFoldingEnabled(ctx, config)) return
-    const pinned = resolvePinnedTools(ctx, config)
-    const installed = folding.get(agent)
-    // A tool this plugin already hid is absent from `schemas()`, so the previous
-    // denial is unioned back in: otherwise every refresh would compute an empty
-    // candidate set and dispose the restriction that produced it.
-    const known = new Set([
-      ...ctx.tools.schemas(agent).map(tool => tool.name),
-      ...installed?.denied ?? [],
-    ])
-    for (const meta of MANDATORY_META_TOOLS) known.delete(meta)
-    // In PTC mode only run_code reaches the wire, so folding adds nothing.
-    if (known.size === 0 || (known.size === 1 && known.has('run_code'))) return
-    const folded = [...known].filter(name => !pinned.has(name)).sort()
-    if (installed !== undefined && installed.denied.join('\n') === folded.join('\n')) return
-    installed?.dispose()
-    folding.delete(agent)
-    if (folded.length === 0) return
-    const text = renderDirectory(folded.map(name => hiddenToolOf(agent, name)))
-    const dispose = agent.ctx.tools.restrict({ deny: folded })
-    folding.set(agent, { dispose, denied: folded, text })
-  }
-
-  ctx.on('agent/status', ({ agent, status }) => {
-    if (status === 'running') refreshFolding(agent)
-  })
-
-  // One disclosure section per agent, on the agent's own context, so it leaves
-  // with that agent and cannot leak one session's folded list into another.
-  const installDirectory = (agent: Agent): void => {
-    agent.ctx.systemPrompt.section({
+  // The host view includes each scope's selected root and does not change it.
+  // A nearer execution host keeps precedence. No policy or approval is replaced.
+  if (foldingRoot !== undefined) {
+    ctx.tools.setHosts(foldingRoot)
+    ctx.systemPrompt.section({
       name: 'tools:lazy-directory',
-      order: agent.ctx.systemPrompt.getSectionOrder('TOOLS_SDK') - 1,
+      order: ctx.systemPrompt.getSectionOrder('TOOLS_SDK') - 1,
       interpolate: false,
-      text: () => folding.get(agent)?.text ?? '',
+      text: ({ scope }) => {
+        const { all, visible } = catalog(scope)
+        const onWire = new Set(visible.map(tool => tool.name))
+        const folded = all.filter(tool => !onWire.has(tool.name))
+          .sort((a, b) => a.name.localeCompare(b.name))
+        return folded.length === 0 ? '' : renderDirectory(folded)
+      },
     })
   }
+}
 
-  for (const agent of ctx.get('agents')?.list() ?? []) {
-    if (isFoldingEnabled(ctx, config)) installDirectory(agent)
-    refreshFolding(agent)
-  }
-  ctx.on('agent/created', ({ agent }) => {
-    if (isFoldingEnabled(ctx, config)) installDirectory(agent)
-    refreshFolding(agent)
-  })
-  ctx.on('agent/disposed', ({ agent }) => {
-    folding.get(agent)?.dispose()
-    folding.delete(agent)
-  })
+/**
+ * Append the folded-tools note to a `list_tools` reply. The model sees folded
+ * tools nowhere on the wire, so without this marker it would answer a direct
+ * native call that fails as `UNKNOWN_TOOL` instead of routing through
+ * `call_tool`. No-op when none of the matches fold.
+ */
+function appendFoldedNote(
+  lines: string[],
+  matches: readonly { readonly name: string }[],
+  foldedNames: ReadonlySet<string>,
+): void {
+  const folded = matches.filter(tool => foldedNames.has(tool.name)).map(tool => tool.name)
+  if (folded.length === 0) return
+  lines.push('')
+  lines.push(`Folded (not on the wire — execute via \`call_tool({ name: ... }\`)): ${folded.join(', ')}`)
 }
 
 /**

@@ -2,19 +2,23 @@ import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
-import { ToolCallId, createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
-import { LlmAdapter } from '@deepseek-ai/dsh-llm'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import LlmRuntime, { ToolCallId, createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
-import LlmRuntime from '@deepseek-ai/dsh-llm'
+import type { PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
 import * as LazyDispatcher from '../src/index.ts'
 
-/** Scripted adapter: one canned chunk array per model request. */
+/**
+ * Scripted adapter: one canned chunk array per model request. Every test below
+ * runs real DSH components (ToolRuntime / AgentLoop / native root registry)
+ * against this adapter, so no network or real model is involved.
+ */
 class MockAdapter extends LlmAdapter {
   readonly requests: GenerateOptions[] = []
   constructor(private readonly script: StreamChunk[][]) { super() }
@@ -42,41 +46,77 @@ function textResponse(text: string): StreamChunk[] {
   ]
 }
 
+/** One assistant step that issues a single tool call (optional leading text). */
+function toolCallResponse(rawCallId: string, name: string, args: object, text?: string): StreamChunk[] {
+  const callId = ToolCallId(rawCallId)
+  const argumentsJson = JSON.stringify(args)
+  const chunks: StreamChunk[] = []
+  let index = 0
+  if (text) {
+    chunks.push(
+      { type: 'block-start', index, blockType: 'text' },
+      { type: 'text-delta', index, text },
+      { type: 'block-end', index, block: { type: 'text', text } },
+    )
+    index += 1
+  }
+  chunks.push(
+    { type: 'block-start', index, blockType: 'tool-call' },
+    { type: 'tool-call-delta', index, id: callId, name, argumentsDelta: argumentsJson.slice(0, 5) },
+    { type: 'tool-call-delta', index, id: callId, argumentsDelta: argumentsJson.slice(5) },
+    {
+      type: 'block-end',
+      index,
+      block: { type: 'tool-call', id: callId, name, arguments: argumentsJson },
+    },
+    { type: 'usage', usage: { inputTokens: 10, outputTokens: 5 } },
+    { type: 'finish', reason: { kind: 'tool-calls' } },
+  )
+  return chunks
+}
+
 
 const testSignal = new AbortController().signal
 
 async function setup(config: LazyDispatcher.Config = {}) {
   const ctx = new Context()
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  // `tools.execute()` dispatches through the selected executor, so the composition
-  // needs one; every shipped profile mounts the native executor.
-  await ctx.plugin(NativeToolExecutor)
+  // `ctx.tools.execute()` resolves through the selected root registry, so the
+  // composition needs one; every shipped profile mounts the native root.
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(LazyDispatcher, config)
   return ctx
 }
 
 /**
- * Composition with an Agent registry: folding is per agent, because
- * `tools.restrict()` requires an agent-scoped context.
+ * Composition with an Agent registry: folding is per agent, because the
+ * folding root is selected on each agent's own scope.
  * @param config - plugin configuration.
- * @returns the context, one created agent, and `run`, which drives one turn and
- *   returns the assembly the request actually used.
+ * @param script - one canned response per model request.
+ * @returns the context, the created agent, `run` (drives one turn to idle and
+ *   returns the re-assembled prompt), and the adapter for request assertions.
  */
 async function setupWithAgent(
   config: LazyDispatcher.Config = {},
-): Promise<{ ctx: Context; agent: Agent; run: () => Promise<PromptAssembly> }> {
+  script: StreamChunk[][] = [textResponse('ok')],
+  nativeConfig: NativeToolRegistry.Config = {},
+): Promise<{ ctx: Context; agent: Agent; run: () => Promise<PromptAssembly>; adapter: MockAdapter }> {
   const ctx = new Context()
   await ctx.plugin(LlmRuntime)
   await ctx.plugin(SessionStore)
+  await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry, nativeConfig)
   await ctx.plugin(LazyDispatcher, config)
   await ctx.plugin(AgentRegistry)
-  await ctx.plugin(AgentLoop, { agents: [] })
-  const adapter = new MockAdapter([textResponse('ok')])
+  await ctx.plugin(AgentLoop, {})
+  const adapter = new MockAdapter(script)
   ctx.llm.registerAdapter(['test'], adapter)
   const agent = await ctx.agentLoop.create(SessionId('lazy-folding-test'), { provider: 'test', model: 'test' })
   const run = async (): Promise<PromptAssembly> => {
@@ -87,7 +127,7 @@ async function setupWithAgent(
     // is observable without driving a second request.
     return ctx.systemPrompt.assemble({ agent, scope: agent })
   }
-  return { ctx, agent, run }
+  return { ctx, agent, run, adapter }
 }
 
 /** Wait for the agent's next transition to idle after a waking send. */
@@ -99,7 +139,22 @@ function waitForIdle(ctx: Context, agent: Agent): Promise<void> {
   })
 }
 
-async function runSingleTool(ctx: Context, name: string, args: unknown, callId = 'test-call') {
+/** Tool names a model request actually carried on the wire. */
+function wireToolNames(request: GenerateOptions | undefined): string[] {
+  return (request?.tools ?? []).map(tool => tool.name)
+}
+
+/** All text of every message a model request carried. */
+function requestText(request: GenerateOptions | undefined): string {
+  return JSON.stringify(request?.messages ?? [])
+}
+
+async function runSingleTool(
+  ctx: Context,
+  name: string,
+  args: Record<string, unknown>,
+  callId: string,
+): Promise<import('@deepseek-ai/dsh-tools').ToolExecutionResult> {
   const batch = await ctx.tools.execute({
     calls: [{
       type: 'tool-call',
@@ -172,7 +227,7 @@ describe('tool-lazy-dispatcher plugin', () => {
   })
 
   it('folds non-pinned tools and injects text directory into system-prompt', async () => {
-    const { ctx, agent, run } = await setupWithAgent()
+    const { ctx, run } = await setupWithAgent()
     ctx.tools.register(mockHeavyTool)
 
     // Register a standard pinned tool (e.g., read)
@@ -203,8 +258,24 @@ describe('tool-lazy-dispatcher plugin', () => {
     expect(lazySection?.text).toContain('A heavy specialized tool that should be folded')
   })
 
+  it('hides folded tools from the wire schema while keeping them callable and introspectable', async () => {
+    const { ctx, agent, run } = await setupWithAgent()
+    ctx.tools.register(mockHeavyTool)
+    await run()
+
+    // Presentation view: folded.
+    expect(ctx.tools.getAll(agent).map(t => t.name)).not.toContain('heavy_domain_tool')
+    // Lookup view: intact — folding must never unplug a tool.
+    expect(ctx.tools.get('heavy_domain_tool', agent)).toBeDefined()
+    // Other agents keep their own view (fresh agent folds the same tool, and
+    // the shared state never leaks between scopes).
+    const other = await ctx.agentLoop.create(SessionId('lazy-folding-test-2'), { provider: 'test', model: 'test' })
+    expect(ctx.tools.getAll(other).map(t => t.name)).not.toContain('heavy_domain_tool')
+    expect(ctx.tools.get('heavy_domain_tool', other)).toBeDefined()
+  })
+
   it('does not fold tools when lazyToolFolding is false in config', async () => {
-    const { ctx, agent, run } = await setupWithAgent({ lazyToolFolding: false })
+    const { ctx, run } = await setupWithAgent({ lazyToolFolding: false })
     ctx.tools.register(mockHeavyTool)
 
     const assembly = await run()
@@ -220,10 +291,11 @@ describe('tool-lazy-dispatcher plugin', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(MemorySessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     ctx.provide('settings', {
       describe: () => [
         {
@@ -238,7 +310,7 @@ describe('tool-lazy-dispatcher plugin', () => {
     } as any)
     await ctx.plugin(LazyDispatcher)
     await ctx.plugin(AgentRegistry)
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(AgentLoop, {})
 
     ctx.tools.register(mockHeavyTool)
     ctx.tools.register(defineTool({
@@ -823,5 +895,155 @@ describe('tool-lazy-dispatcher plugin', () => {
         expect(successResult.content[0].text).toContain('success')
       }
     }
+  })
+
+  // ---------------------------------------------------------------------------
+  // E2E: the full loop with a scripted model — no real LLM anywhere. Each test
+  // drives a real agent turn (AgentLoop → request → tool batch → request) and
+  // asserts on what the adapter actually received, i.e. the compressed wire.
+  // ---------------------------------------------------------------------------
+  describe('e2e with scripted model (no real LLM)', () => {
+    it('keeps folded tools off the wire while call_tool still reaches them mid-turn', async () => {
+      const { ctx, run, adapter } = await setupWithAgent({}, [
+        toolCallResponse('call-1', 'call_tool', {
+          name: 'heavy_domain_tool',
+          arguments: { dataset: 'sales_2026', iterations: 5 },
+        }),
+        textResponse('The heavy tool answered: Processed dataset sales_2026 for 5 iterations.'),
+      ])
+      ctx.tools.register(mockHeavyTool)
+
+      await run()
+
+      // The first request's wire schema is already compressed: pinned and
+      // meta-tools only, the heavy tool present solely as directory text.
+      const wire = wireToolNames(adapter.requests[0])
+      expect(wire).toContain('call_tool')
+      expect(wire).toContain('get_tool_schema')
+      expect(wire).toContain('list_tools')
+      expect(wire).not.toContain('heavy_domain_tool')
+      expect(requestText(adapter.requests[0])).toContain('Directory of Folded Tools')
+      expect(requestText(adapter.requests[0])).toContain('heavy_domain_tool(dataset, iterations?)')
+
+      // The turn completed with a second request whose conversation carries the
+      // nested tool's real output — the proxy actually executed it.
+      expect(adapter.requests.length).toBe(2)
+      expect(requestText(adapter.requests[1])).toContain('Processed dataset sales_2026 for 5 iterations.')
+      expect(adapter.requests[1]?.messages.find(m => m.role === 'tool')).toMatchObject({ isError: false })
+    })
+
+    it('inspects a folded tool schema via get_tool_schema during a live turn', async () => {
+      const { ctx, run, adapter } = await setupWithAgent({}, [
+        toolCallResponse('call-1', 'get_tool_schema', { name: 'heavy_domain_tool' }),
+        textResponse('Checked the heavy tool schema.'),
+      ])
+      ctx.tools.register(mockHeavyTool)
+
+      await run()
+
+      expect(wireToolNames(adapter.requests[0])).not.toContain('heavy_domain_tool')
+      // The introspection result — description and full parameters — reached
+      // the follow-up request even though the tool is folded on this agent.
+      const outcome = adapter.requests[1]?.messages.find(m => m.role === 'tool')
+      expect(outcome).toMatchObject({ isError: false })
+      const block = outcome?.content[0]
+      expect(block?.type === 'text' && JSON.parse(block.text)).toMatchObject({
+        name: 'heavy_domain_tool', parameters: { required: ['dataset'] },
+      })
+    })
+
+    it('finds folded tools via list_tools search during a live turn', async () => {
+      const { ctx, run, adapter } = await setupWithAgent({}, [
+        toolCallResponse('call-1', 'list_tools', { query: 'heavy' }),
+        textResponse('Found the heavy tool.'),
+      ])
+      ctx.tools.register(mockHeavyTool)
+
+      await run()
+
+      expect(wireToolNames(adapter.requests[0])).not.toContain('heavy_domain_tool')
+      const followUp = requestText(adapter.requests[1])
+      expect(followUp).toContain('heavy_domain_tool')
+      // The reply marks the hit as folded so the model routes via call_tool.
+      expect(followUp).toContain('Folded')
+    })
+
+    it('does not widen the selected native registry allowlist', async () => {
+      const { ctx, agent, run, adapter } = await setupWithAgent({}, [
+        toolCallResponse('restricted', 'call_tool', {
+          name: 'heavy_domain_tool', arguments: { dataset: 'not-allowed' },
+        }),
+        textResponse('Restricted.'),
+      ], { allow: [...LazyDispatcher.MANDATORY_META_TOOLS] })
+      let executed = 0
+      ctx.tools.register({ ...mockHeavyTool, async execute() { executed++; return 'unexpected' } })
+      await run()
+      expect(ctx.tools.get('heavy_domain_tool', agent)).toBeUndefined()
+      expect(requestText(adapter.requests[0])).not.toContain('heavy_domain_tool')
+      expect(adapter.requests[1]?.messages.find(message => message.role === 'tool'))
+        .toMatchObject({ isError: true })
+      expect(executed).toBe(0)
+    })
+
+    it('runs folded calls through the original execution guards', async () => {
+      const { ctx, run, adapter } = await setupWithAgent({}, [
+        toolCallResponse('guarded', 'call_tool', {
+          name: 'heavy_domain_tool', arguments: { dataset: 'guarded' },
+        }),
+        textResponse('Denied.'),
+      ])
+      let executed = 0
+      ctx.tools.register({ ...mockHeavyTool, async execute() { executed++; return 'unexpected' } })
+      ctx.tools.guard(call => call.name === 'heavy_domain_tool' ? 'Guard denied the test call' : undefined)
+      await run()
+      expect(wireToolNames(adapter.requests[0])).not.toContain('heavy_domain_tool')
+      expect(adapter.requests[1]?.messages.find(message => message.role === 'tool'))
+        .toMatchObject({ isError: true })
+      expect(requestText(adapter.requests[1])).toContain('Guard denied the test call')
+      expect(executed).toBe(0)
+    })
+
+    it('rejects a direct model call to a folded tool', async () => {
+      const { ctx, run, adapter } = await setupWithAgent({}, [
+        toolCallResponse('direct', 'heavy_domain_tool', { dataset: 'not-declared' }),
+        textResponse('Unavailable as a direct call.'),
+      ])
+      let executed = 0
+      ctx.tools.register({ ...mockHeavyTool, async execute() { executed++; return 'unexpected' } })
+      await run()
+      expect(wireToolNames(adapter.requests[0])).not.toContain('heavy_domain_tool')
+      expect(adapter.requests[1]?.messages.find(message => message.role === 'tool'))
+        .toMatchObject({ isError: true })
+      expect(executed).toBe(0)
+    })
+
+    it('re-folds tools registered between turns without leaking state across agents', async () => {
+      const { ctx, agent, run, adapter } = await setupWithAgent({}, [
+        textResponse('first turn done'),
+        textResponse('second turn done'),
+      ])
+      ctx.tools.register(mockHeavyTool)
+
+      await run()
+      expect(wireToolNames(adapter.requests[0])).not.toContain('heavy_domain_tool')
+
+      // A second tool appears mid-session; the next turn folds it too.
+      ctx.tools.register(defineTool({
+        name: 'late_special_tool',
+        description: 'A specialized tool registered after the first turn.',
+        parameters: { q: { type: 'string', required: true } },
+        output: { schema: { type: 'string' }, render: () => [{ type: 'text', text: 'late' }] },
+        async execute() { return 'late' },
+      }))
+      const idle = waitForIdle(ctx, agent)
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'again' }], source: { kind: 'user' } }))
+      await idle
+
+      expect(wireToolNames(adapter.requests[1])).not.toContain('late_special_tool')
+      const other = await ctx.agentLoop.create(SessionId('lazy-folding-test-3'), { provider: 'test', model: 'test' })
+      expect(ctx.tools.getAll(other).map(t => t.name)).not.toContain('late_special_tool')
+      // Folding one agent's view never hides a tool from another agent's scope.
+      expect(ctx.tools.get('late_special_tool', other)).toBeDefined()
+    })
   })
 })

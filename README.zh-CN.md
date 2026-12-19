@@ -78,21 +78,21 @@
 
 ## 📌 DSH 版本兼容性
 
-本插件跟随 DeepSeek Harness 的**预发布**插件 API，因此与具体 DSH 版本绑定。
-
-| 插件版本 | DeepSeek Harness | 折叠机制 |
+| 插件版本 | DeepSeek Harness | 折叠方式 |
 |---|---|---|
-| `1.2.0` | `>= 0.2.2-alpha.2` | 按 agent 调用 `tools.restrict()`；使用批量工具执行 API |
-| `1.1.0` 及更早 | `< 0.2.2-alpha.2` | 改写 `system-prompt/assemble`；使用单次调用执行器入参 |
+| `1.3.0` | [`0.3.0-rc.4`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4) | 原生工具注册表视图；工具权限和审批规则照常生效 |
+| `1.2.0` | `0.2.2-alpha.2` API 线 | 旧版 `tools.restrict()` 与批量执行 |
+| `1.1.0` 及更早 | 早于 `0.2.2-alpha.2` 的旧 API | 旧版提示词钩子与单次执行器 |
 
-**这两行不能混用。** 旧插件配新 DSH（或反之）会以看起来与本插件无关的方式失败：
-
-- **`Cannot read properties of undefined (reading 'length')`，错误码 `UNKNOWN`，切换模型后每一轮都失败。** `1.1.0` 及更早在 `system-prompt/assemble` 瀑布里读取 `assembly.tools`。该瀑布收到的是 `PromptPresentation`（sections、contexts、variables），而 DSH 在瀑布返回**之后**才用自己的局部变量为结果赋上 `tools`，所以监听器拿到的值里从来没有这个字段。读取它的 `.length` 会在 step 准备阶段抛出，整个 turn 在任何请求发出前就中断。
-- **`tool "list_tools" is already registered`。** 若 bundle 在 host 层和 agent preset 里各列一次本插件，它会被加载两次。`1.2.0` 让元工具按进程幂等；更早的版本会直接让整个组合失败。
-
-`1.2.0` 改为按 agent 折叠：在 agent 自己的 context 上调用 `tools.restrict()`，同时从该 agent 的 schema、查找**和执行**中移除被折叠的工具，披露目录也挂在同一个 context 上。请只在**一处**注册本插件——要么放在需要折叠的 preset 里，要么在全 agent 折叠方式相同的情况下放在 host 层。
+在 0.3.0-rc.4 中，在 **host 层**安装一次即可（默认补丁就是这样加载的）。
+只有当前原生注册表本来就允许三个元工具，插件才会折叠。插件不会替换 agent 或 preset 的根注册表、
+扩大允许列表，或改变 PTC 的 `run_code` 路径。使用独立执行主机注册表的 agent 仍使用原注册表。
+如果 host 的同一作用域已经配置执行主机注册表，请设置 `lazyToolFolding: false`，不要在该作用域挂第二个注册表。
+旧版 Harness 请保留对应的旧插件；其他 0.3 构建尚未验证。
 
 ---
+
+
 
 ## 🚀 安装与启用
 
@@ -214,9 +214,10 @@ pnpm add github:tigermkiiiddd/dsh-tool-lazy-dispatcher
 
 仓库自带一套 Vitest 用例，覆盖元工具注册、模糊检索、schema 查询、派发执行与多模态 `ImageBlock` 保真。
 
-### 为什么不能直接 `pnpm test`
+### 测试环境
 
-用例跑的是**真实 DSH 组件**（`Context`、`ToolRuntime`、`AgentLoop`、原生工具执行器），不是桩。其中 `dsh-agent-loop`、`dsh-session`、`dsh-session-projection`、`dsh-tool-executor-native` **没有发布到 npm**，只存在于 DSH monorepo 内部。因此在本仓库裸跑 `pnpm install && pnpm test` 一定会在解析阶段失败。
+测试在固定的 0.3.0-rc.4 源码工作区中运行，使用真实的 Cordis、Tools、AgentLoop 与原生注册表，模型用脚本替代。不需要 API Key，也不会调用模型。先用 Harness 要求的 Node 和 pnpm 版本安装其工作区依赖。
+
 
 ### 怎么跑
 

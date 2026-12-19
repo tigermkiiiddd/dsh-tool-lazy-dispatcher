@@ -78,21 +78,22 @@ Fast, lightweight turn-by-turn latency. On-demand 3-step execution:
 
 ## 📌 DSH Version Compatibility
 
-This plugin tracks DeepSeek Harness's **pre-stable** plugin APIs, so it is pinned to specific DSH versions.
-
-| Plugin | DeepSeek Harness | Folding seam |
+| Plugin | DeepSeek Harness | Folding behavior |
 |---|---|---|
-| `1.2.0` | `>= 0.2.2-alpha.2` | `tools.restrict()` per agent; batch tool-execution API |
-| `1.1.0` and earlier | `< 0.2.2-alpha.2` | mutates `system-prompt/assemble`; single-call executor input |
+| `1.3.0` | [`0.3.0-rc.4`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4) | Native registry view; scoped tool policies and approvals still apply |
+| `1.2.0` | `0.2.2-alpha.2` API line | Legacy `tools.restrict()` and batch execution |
+| `1.1.0` and earlier | Older API, before `0.2.2-alpha.2` | Legacy prompt hook and single-call executor |
 
-**Do not mix these rows.** Running an older plugin on a newer DSH (or the reverse) fails in ways that look unrelated to this plugin:
-
-- **`Cannot read properties of undefined (reading 'length')`, reported with code `UNKNOWN`, failing every turn after a model switch.** Releases up to `1.1.0` read `assembly.tools` inside the `system-prompt/assemble` waterfall. That waterfall is handed a `PromptPresentation` — sections, contexts and variables — and DSH assigns `tools` from its own local variable *after* the waterfall returns, so the field is never part of the value listeners receive. Reading `.length` off it throws during step preparation, which aborts the turn before any request is sent.
-- **`tool "list_tools" is already registered`.** A bundle listing this plugin once in the host plane and again in an agent preset mounts it twice. `1.2.0` makes the meta-tools idempotent per process; earlier releases fail the whole composition.
-
-`1.2.0` folds per agent: `tools.restrict()` on the agent's own context hides folded tools from that agent's schema, lookup **and** execution, and the disclosure directory is a section on the same context. Register the plugin in **one plane only** — the preset whose agents should fold, or the host when every agent folds identically.
+For 0.3.0-rc.4, install the plugin once in the **host** composition (the default bundle patch does this).
+The plugin folds only when the selected native registry already exposes all three meta-tools.
+It does not replace an agent or preset's root registry, expand its allowlist, or change the PTC `run_code` path.
+An agent using a separate execution-host registry keeps that registry. If the host composition already sets
+an execution-host registry at the same scope, configure `lazyToolFolding: false` rather than mounting a second registry.
+Older Harness versions can keep their matching plugin release; other 0.3 builds were not verified.
 
 ---
+
+
 
 ## 🚀 Installation & Setup
 
@@ -216,7 +217,7 @@ The repository includes a comprehensive Vitest suite covering meta-tool registra
 
 ### Why you cannot just run `pnpm test`
 
-The tests exercise **real DSH components** (`Context`, `ToolRuntime`, `AgentLoop`, the native tool executor), not stubs. Four of those packages — `dsh-agent-loop`, `dsh-session`, `dsh-session-projection`, `dsh-tool-executor-native` — are **not published to npm**; they only exist inside the DSH monorepo. A bare `pnpm install && pnpm test` in this repository therefore fails at module resolution.
+The tests run inside the pinned 0.3.0-rc.4 source workspace: real Cordis, Tools, AgentLoop, and the native registry with a scripted model adapter. No API key or model calls are needed. Install the Harness workspace dependencies first using its pinned Node and pnpm versions.
 
 ### How to run them
 

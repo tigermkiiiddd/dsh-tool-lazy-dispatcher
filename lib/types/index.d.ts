@@ -8,7 +8,7 @@
  *
  * @module @deepseek-ai/dsh-tool-lazy-dispatcher
  */
-import type { Context } from '@deepseek-ai/cordis';
+import { Context } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 export declare const name = "tool-lazy-dispatcher";
 export declare const inject: string[];

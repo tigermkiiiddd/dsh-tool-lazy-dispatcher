@@ -1,6 +1,6 @@
 {
   "name": "dsh-tool-lazy-dispatcher",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Dynamic tool lazy folding and progressive disclosure dispatcher for DeepSeek Harness (DSH) and Cordis",
   "type": "module",
   "main": "lib/index.js",
@@ -51,22 +51,21 @@
   },
   "homepage": "https://github.com/tigermkiiiddd/dsh-tool-lazy-dispatcher#readme",
   "scripts": {
-    "build": "tsdown",
+    "build": "tsc -p tsconfig.json",
     "test": "node scripts/test-in-dsh.mjs",
     "test:direct": "vitest run"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-llm": "^0.2.2-alpha.2",
-    "@deepseek-ai/dsh-tools": "^0.2.2-alpha.2"
+    "@deepseek-ai/cordis": "^4.2.1",
+    "@deepseek-ai/dsh-llm": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-scope": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.4",
+    "@deepseek-ai/schemastery": "^3.20.1"
   },
   "devDependencies": {
-    "tsdown": "^0.22.2",
     "typescript": "^5.7.0",
     "vitest": "^4.1.0",
-    "@deepseek-ai/cordis": "^4.0.6-alpha.1",
-    "@deepseek-ai/dsh-agent": "^0.2.2-alpha.2",
-    "@deepseek-ai/dsh-settings": "^0.2.2-alpha.2",
-    "@deepseek-ai/dsh-system-prompt": "^0.2.2-alpha.2",
-    "@deepseek-ai/schemastery": "^3.18.5"
+    "@deepseek-ai/dsh-settings": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.4"
   }
 }
