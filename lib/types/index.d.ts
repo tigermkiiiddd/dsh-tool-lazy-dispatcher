@@ -8,7 +8,7 @@
  *
  * @module @deepseek-ai/dsh-tool-lazy-dispatcher
  */
-import { Context } from '@deepseek-ai/cordis';
+import { Context, type Volatile } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 export declare const name = "tool-lazy-dispatcher";
 export declare const inject: string[];
@@ -20,13 +20,31 @@ export declare const inject: string[];
 export declare const DEFAULT_PINNED_TOOLS: readonly string[];
 export interface Config {
     /** Whether dynamic lazy tool folding is active (default true). */
-    lazyToolFolding?: boolean;
+    lazyToolFolding?: boolean | Volatile<boolean>;
     /** List of additional tool names to keep pinned alongside the defaults. */
-    pinnedTools?: string[];
+    pinnedTools?: string[] | Volatile<string[]>;
+    /** Replace recommended pins with the custom list (default false). */
+    useCustomPinnedTools?: boolean | Volatile<boolean>;
+    /** Comma- or whitespace-separated tool names, used only when enabled. */
+    customPinnedTools?: string | Volatile<string>;
     /** Maximum number of search matches to return with full schema and usage (default 10). */
     maxFullResults?: number;
 }
-export declare const Config: z<Config>;
+export declare const Config: z<Schemastery.ObjectS<NoInfer<{
+    lazyToolFolding: z<boolean, boolean, "volatile-defined">;
+    pinnedTools: z<NoInfer<string[]>, NoInfer<string[]>, "volatile-defined">;
+    useCustomPinnedTools: z<boolean, boolean, "volatile-defined">;
+    customPinnedTools: z<string, string, "volatile-defined">;
+    legacySettingsImported: z<boolean, boolean, "volatile-defined">;
+    maxFullResults: z<number, number, "defined">;
+}>>, Schemastery.ObjectT<NoInfer<{
+    lazyToolFolding: z<boolean, boolean, "volatile-defined">;
+    pinnedTools: z<NoInfer<string[]>, NoInfer<string[]>, "volatile-defined">;
+    useCustomPinnedTools: z<boolean, boolean, "volatile-defined">;
+    customPinnedTools: z<string, string, "volatile-defined">;
+    legacySettingsImported: z<boolean, boolean, "volatile-defined">;
+    maxFullResults: z<number, number, "defined">;
+}>>, "plain">;
 /** The only three indispensable meta-tools provided by this dispatcher that must always remain pinned. */
 export declare const MANDATORY_META_TOOLS: readonly string[];
 /**

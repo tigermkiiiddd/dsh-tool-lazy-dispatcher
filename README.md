@@ -20,6 +20,18 @@ In conventional architectures, the full JSON Schema for every registered tool is
 
 ---
 
+
+### Tool Folding & Budget
+
+Open **Settings → Tool Folding & Budget**, or **Plugins → DSH Lazy Dispatcher → Configure**. The **Dynamic tool folding** switch is also available under General Settings and is on by default; switching it off exposes the agent's existing tool list directly. When it is on, search the table and pin or fold individual tools, or enter exact names in the custom list. **Restore recommended pins** clears the custom list. Press **Save**; the next model request uses the selected policy without restarting. Requests in progress are unaffected. A change to the tool list can temporarily reduce prefix-cache hits and slow responses in the current session.
+
+The dashboard displays the tools observed in the current session's requests, or a labeled reference catalog before the first request. Counts include observed tool calls and the target of `call_tool`. Switch between this session, this browser’s observed sessions, and a separate legacy total to avoid double-counting old history. Clear counts in the selected scope. Click column headers to sort in either direction. The budget comparison includes the estimated compact directory cost and is not provider billing or cache-hit data; tools without a reliable estimate are labeled separately. YAML `pinnedTools` additions and the three dispatcher tools stay pinned when admitted by the agent. PTC and agent tool permissions are unchanged.
+
+For headless use, set `lazyToolFolding`, `useCustomPinnedTools`, and `customPinnedTools: "tool_name another_tool"` on the dispatcher's own configuration. The plugin fills unset preferences once from the legacy `ui-settings` entry in the same profile, when present. You can also paste the two legacy settings via **Import legacy settings**, review them, and save. Existing YAML `pinnedTools` additions still work. Tool names are matched exactly, not guessed. After a request is observed, unmatched custom pins are marked without deleting them; a different session or preset may have a different registry. The official search identifier was `grep` in both versions, not the legacy dashboard label `grep_search`.
+
+In **Legacy history**, hide or show old counts without deleting them. Use **Transfer legacy call counts** to generate a JSON backup, move it to another browser or Web address, or explicitly clear the old counts. Import keeps the higher count per tool and never changes current statistics. For a browser still running the old dashboard without export, its original site's storage value is `dsh.tool_call_stats`; copy that JSON before switching sites.
+
+
 ## ⚡ Core Architecture & Features
 
 This dispatcher implements a **three-tier Progressive Tool Disclosure protocol**:
@@ -114,7 +126,7 @@ Older Harness versions can keep their matching plugin release; other 0.3 builds 
 
 Run inside your DSH workspace or profile:
 ```bash
-dsh plugin install github:tigermkiiiddd/dsh-tool-lazy-dispatcher
+dsh plugin --profile web add github:tigermkiiiddd/dsh-tool-lazy-dispatcher
 ```
 
 ---
@@ -138,10 +150,6 @@ pnpm add github:tigermkiiiddd/dsh-tool-lazy-dispatcher
           - mcp__chrome__take_screenshot
           - mcp__sprite-pipeline__inspect_node_media
 
-- id: ui-settings
-  name: "@deepseek-ai/dsh-client-ui-settings"
-  config:
-    lazyToolFolding: true
 ```
 
 ---
@@ -218,6 +226,16 @@ The repository includes a comprehensive Vitest suite covering meta-tool registra
 ### Why you cannot just run `pnpm test`
 
 The tests run inside the pinned 0.3.0-rc.4 source workspace: real Cordis, Tools, AgentLoop, and the native registry with a scripted model adapter. No API key or model calls are needed. Install the Harness workspace dependencies first using its pinned Node and pnpm versions.
+
+CI installs the **actual npm tarball** with the stock rc.4 `dsh plugin --profile web add` command in an isolated profile, then tests real Settings in Chromium. It checks migrated preferences, legacy counts, the table and persistence. It then removes only the test copy's client export to prove the Settings entry check fails. This requires pnpm on PATH and does not validate the native Desktop installer or provider cache behavior.
+
+The same browser test sends turns through Harness to a local OpenAI-compatible fake model. It checks the actual request tools and real tool results in a disposable workspace, including discovery, schema lookup, proxy execution, live toggles, direct calls after pinning, and call counts after reload. It needs no model API key and does not measure whether a real model chooses those tools.
+
+```sh
+npm run build
+npx playwright@1.61.1 install chromium
+npm run test:packaged-gui
+```
 
 ### How to run them
 

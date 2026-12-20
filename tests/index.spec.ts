@@ -13,6 +13,7 @@ import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import type { PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
 import * as LazyDispatcher from '../src/index.ts'
+import { legacyMigrationOps } from '../src/settings-migration.ts'
 
 /**
  * Scripted adapter: one canned chunk array per model request. Every test below
@@ -104,6 +105,7 @@ async function setupWithAgent(
   config: LazyDispatcher.Config = {},
   script: StreamChunk[][] = [textResponse('ok')],
   nativeConfig: NativeToolRegistry.Config = {},
+  readLiveConfig?: () => LazyDispatcher.Config,
 ): Promise<{ ctx: Context; agent: Agent; run: () => Promise<PromptAssembly>; adapter: MockAdapter }> {
   const ctx = new Context()
   await ctx.plugin(LlmRuntime)
@@ -113,7 +115,9 @@ async function setupWithAgent(
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(NativeToolRegistry, nativeConfig)
-  await ctx.plugin(LazyDispatcher, config)
+  if (readLiveConfig) {
+    await ctx.plugin({ inject: LazyDispatcher.inject, apply: child => LazyDispatcher.apply(child, readLiveConfig()) })
+  } else await ctx.plugin(LazyDispatcher, config)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(AgentLoop, {})
   const adapter = new MockAdapter(script)
@@ -283,56 +287,71 @@ describe('tool-lazy-dispatcher plugin', () => {
     // When disabled, heavy_domain_tool stays in the agent's tools
     expect(toolNames).toContain('heavy_domain_tool')
     const lazySection = assembly.sections.find(s => s.name === 'tools:lazy-directory')
-    expect(lazySection).toBeUndefined()
+    expect(lazySection?.text ?? '').toBe('')
   })
 
-  it('allows folding default tools when user customizes pinned list, while always keeping mandatory meta-tools', async () => {
-    // Register settings service mock with user-customized pinned list that excludes 'read'
-    const ctx = new Context()
-    await ctx.plugin(LlmRuntime)
-    await ctx.plugin(SessionStore)
-    await ctx.plugin(MemorySessionDataService)
-    await ctx.plugin(SessionProjectionRegistry)
-    await ctx.plugin(SystemPrompt)
-    await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolRegistry)
-    ctx.provide('settings', {
-      describe: () => [
-        {
-          ns: 'ui-settings',
-          value: {
-            lazyToolFolding: true,
-            // User only pins heavy_domain_tool, explicitly omitting 'read'
-            pinnedTools: 'heavy_domain_tool',
-          },
-        },
-      ],
-    } as any)
-    await ctx.plugin(LazyDispatcher)
-    await ctx.plugin(AgentRegistry)
-    await ctx.plugin(AgentLoop, {})
-
+  it('switches folding off and back on live in the same agent without changing its registry', async () => {
+    let folding = false
+    const { ctx, run, agent, adapter } = await setupWithAgent({}, [textResponse('off'), textResponse('on'), textResponse('off again')], {}, () => ({
+      lazyToolFolding: { get: () => folding } as never,
+    }))
     ctx.tools.register(mockHeavyTool)
-    ctx.tools.register(defineTool({
-      name: 'read',
-      description: 'read file',
-      parameters: { path: { type: 'string', required: true } },
+    await run()
+    expect(wireToolNames(adapter.requests.at(-1))).toContain('heavy_domain_tool')
+    folding = true
+    const folded = await run()
+    expect(wireToolNames(adapter.requests.at(-1))).not.toContain('heavy_domain_tool')
+    expect(folded.sections.some(s => s.name === 'tools:lazy-directory' && s.text.includes('heavy_domain_tool'))).toBe(true)
+    expect(ctx.tools.get('heavy_domain_tool', agent)).toBeDefined()
+    folding = false
+    await run()
+    expect(wireToolNames(adapter.requests.at(-1))).toContain('heavy_domain_tool')
+  })
+
+  it('keeps tool schema order and folded directory stable across requests when settings stay the same', async () => {
+    const { ctx, run, adapter } = await setupWithAgent({}, [textResponse('first'), textResponse('second')])
+    ctx.tools.register(mockHeavyTool)
+    const first = await run()
+    const second = await run()
+    expect(adapter.requests).toHaveLength(2)
+    expect(adapter.requests[0].tools).toEqual(adapter.requests[1].tools)
+    expect(first.sections.find(row => row.name === 'tools:lazy-directory')?.text)
+      .toBe(second.sections.find(row => row.name === 'tools:lazy-directory')?.text)
+  })
+
+  it.each([
+    ['grep', true],
+    ['grep_search', false],
+  ] as const)('preserves the exact old pin %s in the actual request without inventing a tool alias', async (name, grepIsPinned) => {
+    const ops = legacyMigrationOps({ lazyToolFolding: true, pinnedTools: name }, {})
+    const migrated = Object.fromEntries(ops.map(op => [op.path[0]!, op.value])) as LazyDispatcher.Config
+    const { ctx, run, adapter } = await setupWithAgent(migrated)
+    ctx.tools.register({ ...mockHeavyTool, name: 'grep' })
+    await run()
+    const offered = wireToolNames(adapter.requests.at(-1))
+    expect(offered.includes('grep')).toBe(grepIsPinned)
+    expect(offered).not.toContain('grep_search')
+  })
+
+  it.each([
+    { enabled: false, custom: 'heavy_domain_tool', defaultPinned: true, heavyPinned: false },
+    { enabled: true, custom: 'heavy_domain_tool, \n   heavy_domain_tool', defaultPinned: false, heavyPinned: true },
+    { enabled: true, custom: ' , \n ', defaultPinned: true, heavyPinned: false },
+  ])('uses the configured pin mode: $enabled / $custom', async ({ enabled, custom, defaultPinned, heavyPinned }) => {
+    const { ctx, run } = await setupWithAgent({
+      useCustomPinnedTools: enabled, customPinnedTools: custom, pinnedTools: ['extra_pin'],
+    })
+    ctx.tools.register(mockHeavyTool)
+    for (const name of ['read', 'extra_pin']) ctx.tools.register(defineTool({
+      name, description: 'sample tool', parameters: {},
       output: { schema: { type: 'string' }, render: () => [] },
       async execute() { return 'ok' },
     }))
-
-    const agent = await ctx.agentLoop.create(SessionId('lazy-pinned-test'), { provider: 'test', model: 'test' })
-    const assembly = await ctx.systemPrompt.assemble({ agent, scope: agent })
-    const toolNames = assembly.tools.map(t => t.name)
-
-    // User explicitly pinned heavy_domain_tool, so it stays active
-    expect(toolNames).toContain('heavy_domain_tool')
-    // Mandatory meta-tools must ALWAYS remain pinned
-    expect(toolNames).toContain('list_tools')
-    expect(toolNames).toContain('get_tool_schema')
-    expect(toolNames).toContain('call_tool')
-    // 'read' was not in user's pinned list, so it was successfully folded!
-    expect(toolNames).not.toContain('read')
+    const names = (await run()).tools.map(t => t.name)
+    expect(names.includes('read')).toBe(defaultPinned)
+    expect(names.includes('heavy_domain_tool')).toBe(heavyPinned)
+    expect(names.filter(name => name === 'heavy_domain_tool')).toHaveLength(heavyPinned ? 1 : 0)
+    expect(names).toEqual(expect.arrayContaining(['extra_pin', 'list_tools', 'get_tool_schema', 'call_tool']))
   })
 
   it('discovers and searches tools with list_tools', async () => {

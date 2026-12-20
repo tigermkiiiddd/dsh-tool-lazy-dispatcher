@@ -39,4 +39,9 @@ jobs:
         run: |
           npm install --ignore-scripts --package-lock=false
           npm run build
-          npm pack --dry-run
+      - name: Install Chromium for the packaged GUI test
+        working-directory: plugin
+        run: npx --yes playwright@1.61.1 install --with-deps chromium
+      - name: Exercise packaged Settings and tool execution with a local fake model
+        working-directory: plugin
+        run: npm run test:packaged-gui

@@ -9,7 +9,7 @@
  * @module @deepseek-ai/dsh-tool-lazy-dispatcher
  */
 
-import { Context } from '@deepseek-ai/cordis'
+import { Context, type Volatile } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { defineTool, RUN_CODE_NAME, type ToolRegistry, type ToolDefinition, type ToolRunContext, type ToolResult } from '@deepseek-ai/dsh-tools'
 import { scopeOf } from '@deepseek-ai/dsh-scope'
@@ -17,6 +17,8 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-settings'
+import dashboardCatalog from './dashboard-catalog.json' with { type: 'json' }
+import { registerLegacyMigration } from './settings-migration.js'
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
 
@@ -28,80 +30,29 @@ export const inject = ['tools', 'systemPrompt']
  * Defaults are official DSH tools only; non-existent names are harmless
  * (intersection with the live registry) but extra local tools should be added via `pinnedTools`.
  */
-export const DEFAULT_PINNED_TOOLS: readonly string[] = [
-  // File
-  'read',
-  'read_image',
-  'write',
-  'edit',
-  'str_replace_editor',
-
-  // Search
-  'glob',
-  'grep',
-
-  // Shell
-  'bash',
-  'pwsh',
-
-  // Subagents
-  'subagent',
-
-  // Web
-  'web_search',
-  'web_fetch',
-
-  // Skills
-  'skill',
-
-  // User interaction
-  'ask_user_question',
-
-  // Planning
-  'todo_write',
-
-  // Deliverables
-  'present',
-
-  // Dispatcher meta-tools & PTC transport
-  'list_tools',
-  'get_tool_schema',
-  'call_tool',
-  'run_code',
-]
+export const DEFAULT_PINNED_TOOLS: readonly string[] = dashboardCatalog.defaults
 
 export interface Config {
   /** Whether dynamic lazy tool folding is active (default true). */
-  lazyToolFolding?: boolean
+  lazyToolFolding?: boolean | Volatile<boolean>
   /** List of additional tool names to keep pinned alongside the defaults. */
-  pinnedTools?: string[]
+  pinnedTools?: string[] | Volatile<string[]>
+  /** Replace recommended pins with the custom list (default false). */
+  useCustomPinnedTools?: boolean | Volatile<boolean>
+  /** Comma- or whitespace-separated tool names, used only when enabled. */
+  customPinnedTools?: string | Volatile<string>
   /** Maximum number of search matches to return with full schema and usage (default 10). */
   maxFullResults?: number
 }
 
-export const Config: z<Config> = z.object({
-  lazyToolFolding: z.boolean().default(true),
-  pinnedTools: z.array(z.string()).default([]),
+export const Config = z.object({
+  lazyToolFolding: z.boolean().default(true).volatile(),
+  pinnedTools: z.array(z.string()).default([]).volatile(),
+  useCustomPinnedTools: z.boolean().default(false).volatile(),
+  customPinnedTools: z.string().default('').volatile(),
+  legacySettingsImported: z.boolean().default(false).volatile(),
   maxFullResults: z.natural().default(10),
 })
-
-/** Check whether lazy tool folding is currently enabled in settings or config. */
-function isFoldingEnabled(ctx: Context, config: Config): boolean {
-  if (config.lazyToolFolding === false) return false
-  const settings = ctx.get('settings')
-  if (settings) {
-    try {
-      const entry = settings.describe().find(row => row.ns === 'ui-settings')
-      if (entry && typeof entry.value === 'object' && entry.value !== null) {
-        const val = (entry.value as Record<string, unknown>).lazyToolFolding
-        if (typeof val === 'boolean') return val
-      }
-    } catch {
-      // Fallback to config
-    }
-  }
-  return true
-}
 
 type Scope = Parameters<ToolRegistry['getAll']>[0]
 type ToolSource = Pick<ToolRegistry, 'get' | 'getAll'>
@@ -157,11 +108,7 @@ class FoldingToolRegistry implements ToolRegistry {
 }
 
 /** The only three indispensable meta-tools provided by this dispatcher that must always remain pinned. */
-export const MANDATORY_META_TOOLS: readonly string[] = [
-  'list_tools',
-  'get_tool_schema',
-  'call_tool',
-]
+export const MANDATORY_META_TOOLS: readonly string[] = dashboardCatalog.mandatory
 
 /** Root contexts that already registered the meta-tools in this process. */
 const META_TOOL_OWNER = new WeakSet<object>()
@@ -186,48 +133,23 @@ function claimMetaTools(ctx: Context): boolean {
   return true
 }
 
-/** Resolve the effective set of pinned tool names from defaults, config, and settings. */
-function resolvePinnedTools(ctx: Context, config: Config): Set<string> {
-  const pinned = new Set<string>()
-  let userConfigured = false
+/** Resolve live Cordis settings, and accept plain configuration for programmatic use. */
+function current<T>(value: T | { get(): unknown } | undefined): T | undefined {
+  return value != null && typeof value === 'object' && 'get' in value
+    ? (value as { get(): unknown }).get() as T
+    : value as T | undefined
+}
 
-  const settings = ctx.get('settings')
-  if (settings) {
-    try {
-      const entry = settings.describe().find(row => row.ns === 'ui-settings')
-      if (entry && typeof entry.value === 'object' && entry.value !== null) {
-        const raw = (entry.value as Record<string, unknown>).pinnedTools
-        if (typeof raw === 'string' && raw.trim()) {
-          userConfigured = true
-          for (const item of raw.split(/[\s,]+/)) {
-            if (item.trim()) pinned.add(item.trim())
-          }
-        }
-      }
-    } catch {
-      // Fallback
-    }
+/** Resolve the effective list without changing the underlying tool registry or permissions. */
+function resolvePinnedTools(config: Config): Set<string> {
+  const custom = current<boolean>(config.useCustomPinnedTools) === true
+    ? (current<string>(config.customPinnedTools) ?? '').split(/[\s,]+/).filter(Boolean)
+    : []
+  const pinned = new Set(custom.length ? custom : DEFAULT_PINNED_TOOLS)
+  for (const item of current<readonly string[]>(config.pinnedTools) ?? []) {
+    if (item.trim()) pinned.add(item.trim())
   }
-
-  // If not customized by the user, populate from the recommended default list
-  if (!userConfigured) {
-    for (const item of DEFAULT_PINNED_TOOLS) {
-      pinned.add(item)
-    }
-  }
-
-  // Pinned tools from plugin configuration (e.g. cordis.patch.yml) are always merged
-  if (Array.isArray(config.pinnedTools)) {
-    for (const item of config.pinnedTools) {
-      if (item.trim()) pinned.add(item.trim())
-    }
-  }
-
-  // The dispatcher meta-tools are the only tools that must NEVER be folded
-  for (const meta of MANDATORY_META_TOOLS) {
-    pinned.add(meta)
-  }
-
+  for (const meta of MANDATORY_META_TOOLS) pinned.add(meta)
   return pinned
 }
 
@@ -340,8 +262,9 @@ export function parseInnerArgs(raw: unknown): Record<string, unknown> {
 export function apply(ctx: Context, config: Config = {}): void {
   const ownsTools = claimMetaTools(ctx)
   const rootContext = scopeOf(ctx) === undefined
-  const foldingRoot = ownsTools && rootContext && config.lazyToolFolding !== false
-    ? new FoldingToolRegistry(() => isFoldingEnabled(ctx, config) ? resolvePinnedTools(ctx, config) : undefined)
+  if (rootContext && ownsTools) registerLegacyMigration(ctx)
+  const foldingRoot = ownsTools && rootContext
+    ? new FoldingToolRegistry(() => current<boolean>(config.lazyToolFolding) !== false ? resolvePinnedTools(config) : undefined)
     : undefined
 
   const catalog = (scope?: Scope) => {
@@ -724,14 +647,7 @@ function renderDirectory(
   folded: readonly { readonly name: string; readonly description: string; parameters?: unknown }[],
 ): string {
   return [
-    '## Specialized & Domain Tools (Progressive Disclosure)',
-    'To optimize KV Cache and context tokens, full parameter schemas for specialized domain tools are folded.',
-    '- To search/discover tools: call `list_tools({ query: "<keyword>" })` (returns complete descriptions and parameter schemas for matching tools in one call).',
-    '- To view all tool categories or directory: call `list_tools({ action: "list" })`.',
-    '- To inspect complete parameter specifications: call `get_tool_schema({ name: "<tool_name>" })`.',
-    '- To execute any folded tool: call `call_tool({ name: "<tool_name>", arguments: { ... } })`.',
-    '',
-    '### Directory of Folded Tools:',
+    ...dashboardCatalog.directoryHeader,
     ...folded.map(tool => `- \`${formatSignature(tool)}\`: ${summarizeDescription(tool.description, 140)}`),
   ].join('\n')
 }

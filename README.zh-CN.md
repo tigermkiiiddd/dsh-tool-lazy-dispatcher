@@ -20,6 +20,20 @@
 
 ---
 
+
+### 工具折叠与预算
+
+常驻名单按工具的准确名称匹配，不自动猜别名。观察到模型请求后，不在该请求里的自定义名称会提示，但不会删除；不同会话或预设的工具可能不同。官方搜索工具在新旧版本中都叫 `grep`，不是旧 GUI 表里的 `grep_search`。
+
+在「旧版历史统计」可以隐藏和恢复旧计数；「迁移旧版调用统计」可生成 JSON 备份、导入到别的浏览器或 Web 地址，也可明确清空旧计数。导入对同一个工具取较大值，不会累加或改动新版统计。还在用没有导出的旧版时，可先从原站点的本地存储复制 `dsh.tool_call_stats` 的 JSON。
+
+打开 **设置 → 工具折叠与预算**，也可从 **插件 → DSH Lazy Dispatcher → 配置** 进入。「动态折叠工具」也能从通用设置快捷切换，默认开启；关掉后，模型直接收到当前 Agent 本来有权限使用的工具清单。开启时可在表里搜索、逐项设为常驻或折叠，也可手填工具全名。「恢复推荐清单」会清除自定义。按 **保存** 后下一次模型请求生效，不用重启。正在处理的请求不受影响。工具清单变化后，当前会话可能暂时少命中部分前缀缓存，响应也可能稍慢。
+
+看板显示当前会话已收到的请求中的工具；还没收到请求时会标明是参考目录。调用次数保存在当前浏览器，可查看当前会话或本浏览器累计；`call_tool` 会记到被代理的工具，可清空相应范围。旧版累计单独显示，不跟新版叠加。表头支持按名称、描述、分类、Token、调用次数和状态双向排序。预算对比包含折叠目录开销，Token 是估算，不是模型账单或缓存命中；没有可靠估值的条目会单独标示。YAML 的 `pinnedTools` 追加项和三项调度工具，在当前 Agent 有权限时始终保留。原有权限和 PTC 路径不变。
+
+无界面时可在插件配置里设 `lazyToolFolding`、`useCustomPinnedTools` 和 `customPinnedTools: "工具名 另一个工具名"`。同一 profile 若还保留旧版 `ui-settings` 的总开关或替换清单，会在首次启动时补到新配置的空缺处，不会覆盖已设的新值。也可以从看板「导入旧版配置」粘贴这两项后保存。原有 YAML 追加项仍兼容。
+
+
 ## ⚡ 核心设计与特性
 
 本插件通过 **三层渐进式暴露协议（Progressive Tool Disclosure）** 彻底解决上述问题：
@@ -113,7 +127,7 @@
 
 在 DSH 根目录或对应 profile 下执行：
 ```bash
-dsh plugin install github:tigermkiiiddd/dsh-tool-lazy-dispatcher
+dsh plugin --profile web add github:tigermkiiiddd/dsh-tool-lazy-dispatcher
 ```
 
 ---
@@ -137,10 +151,6 @@ pnpm add github:tigermkiiiddd/dsh-tool-lazy-dispatcher
           - mcp__chrome__take_screenshot
           - mcp__sprite-pipeline__inspect_node_media
 
-- id: ui-settings
-  name: "@deepseek-ai/dsh-client-ui-settings"
-  config:
-    lazyToolFolding: true
 ```
 
 ---
@@ -217,6 +227,16 @@ pnpm add github:tigermkiiiddd/dsh-tool-lazy-dispatcher
 ### 测试环境
 
 测试在固定的 0.3.0-rc.4 源码工作区中运行，使用真实的 Cordis、Tools、AgentLoop 与原生注册表，模型用脚本替代。不需要 API Key，也不会调用模型。先用 Harness 要求的 Node 和 pnpm 版本安装其工作区依赖。
+
+CI 用原版 rc.4 的 `dsh plugin --profile web add` 把**实际 npm 安装包**装入隔离配置，再通过 Chromium 检查旧设置、旧统计、工具表和保存重开。随后只移除测试副本的客户端导出，确认设置入口检查会报错。需要 pnpm 在 PATH 上；这不代替原生桌面整包或真实模型缓存验收。
+
+同一浏览器测试也会从 Harness 发送会话给本地假模型，检查请求里的真实工具清单和临时工作区的实际工具结果，包括发现工具、查参数、代理调用、会话中切换开关、常驻后直调，以及刷新后计数不重复；不需要模型 API Key，也不判断真实模型会不会主动选对工具。
+
+```sh
+npm run build
+npx playwright@1.61.1 install chromium
+npm run test:packaged-gui
+```
 
 
 ### 怎么跑
